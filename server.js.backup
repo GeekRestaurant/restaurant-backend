@@ -1,0 +1,65 @@
+
+require('dotenv').config();
+
+const express = require('express');
+const cors = require('cors');
+
+const app = express();
+
+app.use(cors({ origin: 'http://localhost:5173' }));
+app.use(express.json());
+
+const ERP_URL = process.env.ERPNEXT_URL;
+const API_KEY = process.env.ERPNEXT_API_KEY;
+const API_SECRET = process.env.ERPNEXT_API_SECRET;
+
+async function erpGet(resource, params = {}) {
+  const url = new URL(`${ERP_URL}/api/resource/${resource}`);
+
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(
+      key,
+      typeof value === 'string' ? value : JSON.stringify(value)
+    );
+  }
+
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `token ${API_KEY}:${API_SECRET}`,
+      Accept: 'application/json',
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`ERPNext returned HTTP ${response.status}`);
+  }
+
+  const result = await response.json();
+  return result.data || [];
+}
+
+app.get('/api/item-image/:itemCode', async (req, res) => {
+  try {
+    const itemCode = req.params.itemCode;
+
+    const items = await erpGet(`Item/${encodeURIComponent(itemCode)}`);
+
+    res.json({
+      item_code: items.item_code,
+      item_name: items.item_name,
+      image: items.image || null,
+    });
+  } catch (error) {
+    console.error('Item image check failed:', error.message);
+    res.status(502).json({ error: 'Could not retrieve item image.' });
+  }
+});
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+const port = Number(process.env.PORT) || 3001;
+
+app.listen(port, () => {
+  console.log(`Restaurant backend running at http://localhost:${port}`);
+});
