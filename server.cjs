@@ -25,6 +25,53 @@ const DATA_DIR = process.env.DATA_DIR || '/data';
 const TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Manila';
 const MENU_GROUPS = ['Pizzas', 'Drinks', 'Sides', 'Desserts'];
 
+// ---------- Payment methods and discounts ----------
+const PAYMENT_METHODS = ['CASH', 'QRPH', 'CARD'];
+const METHOD_ALIASES = new Map([
+  ['CASH', 'CASH'],
+  ['QR', 'QRPH'], ['QR_PH', 'QRPH'], ['QRPH', 'QRPH'],
+  ['CARD', 'CARD'], ['CREDIT', 'CARD'], ['DEBIT', 'CARD'], ['CREDIT_CARD', 'CARD'], ['DEBIT_CARD', 'CARD'],
+]);
+const VAT_RATE = 0.12;
+// Menu prices are treated as VAT-inclusive unless PRICES_INCLUDE_VAT=false.
+const PRICES_INCLUDE_VAT = process.env.PRICES_INCLUDE_VAT !== 'false';
+const pregnantRate = Number(process.env.PREGNANT_DISCOUNT_RATE || 0.1);
+const DISCOUNTS = {
+  SENIOR: { label: 'Senior citizen', rate: 0.2, vat_exempt: true },
+  PWD: { label: 'Person with disability', rate: 0.2, vat_exempt: true },
+  // Store policy, not a legal requirement. Change it with PREGNANT_DISCOUNT_RATE (0.10 = 10%).
+  PREGNANT: {
+    label: 'Pregnant customer',
+    rate: Number.isFinite(pregnantRate) && pregnantRate >= 0 && pregnantRate <= 1 ? pregnantRate : 0.1,
+    vat_exempt: false,
+  },
+};
+
+function money(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function normalizeMethod(value) {
+  const key = String(value).trim().toUpperCase().replace(/[\s-]+/g, '_');
+  return METHOD_ALIASES.get(key) || null;
+}
+
+function computeDiscount(subtotal, type) {
+  if (!Object.prototype.hasOwnProperty.call(DISCOUNTS, type)) return null;
+  const rule = DISCOUNTS[type];
+  // Senior and PWD: take out the 12% VAT first, then 20% off. Others: a plain percentage.
+  const base = rule.vat_exempt && PRICES_INCLUDE_VAT ? subtotal / (1 + VAT_RATE) : subtotal;
+  const payable = money(base * (1 - rule.rate));
+  return {
+    type,
+    label: rule.label,
+    rate: rule.rate,
+    vat_exempt: rule.vat_exempt,
+    amount: money(subtotal - payable),
+    status: 'PENDING_VERIFICATION',
+  };
+}
+
 // ---------- Small helpers ----------
 function fail(res, status, code, message) {
   return res.status(status).json({ error: { code, message } });
@@ -158,11 +205,20 @@ function displayColumn(o) {
 function publicView(o) {
   return {
     order_no: o.order_no,
+    service_type: o.service_type || 'DINE_IN',
     payment_status: o.payment_status,
     fulfillment_status: o.fulfillment_status,
     display_column: displayColumn(o),
     items: o.items,
+    subtotal: o.subtotal === undefined ? o.total : o.subtotal,
+    discount: o.discount
+      ? { type: o.discount.type, label: o.discount.label, rate: o.discount.rate, amount: o.discount.amount, status: o.discount.status }
+      : null,
     total: o.total,
+    payment_method: o.payment ? o.payment.method : o.payment_method_pref || null,
+    payment: o.payment
+      ? { method: o.payment.method, amount_received: o.payment.amount_received, change: o.payment.change, paid_at: o.payment.paid_at }
+      : null,
     created_at: o.created_at,
   };
 }
@@ -170,6 +226,7 @@ function publicView(o) {
 function kitchenView(o) {
   return {
     order_no: o.order_no,
+    service_type: o.service_type || 'DINE_IN',
     fulfillment_status: o.fulfillment_status,
     items: o.items.map(i => ({ name: i.name, quantity: i.quantity })),
     created_at: o.created_at,
@@ -246,8 +303,28 @@ app.post('/api/v1/orders', wrap(async (req, res) => {
       line_total: Math.round(found.price * quantity * 100) / 100,
     });
   }
-  const total = Math.round(items.reduce((s, i) => s + i.line_total, 0) * 100) / 100;
+  const subtotal = money(items.reduce((s, i) => s + i.line_total, 0));
+  const paymentMethod = body.payment_method === undefined ? 'CASH' : normalizeMethod(body.payment_method);
+  if (!paymentMethod) {
+    return fail(res, 400, 'INVALID_PAYMENT_METHOD', 'Payment method must be ' + PAYMENT_METHODS.join(', ') + '.');
+  }
+  const discountType =
+    body.discount_type === undefined || body.discount_type === null || body.discount_type === ''
+      ? 'NONE'
+      : String(body.discount_type).toUpperCase();
+  const discount = discountType === 'NONE' ? null : computeDiscount(subtotal, discountType);
+  if (discountType !== 'NONE' && !discount) {
+    return fail(res, 400, 'INVALID_DISCOUNT_TYPE', 'Discount type must be NONE, SENIOR, PWD or PREGNANT.');
+  }
+  const total = money(subtotal - (discount ? discount.amount : 0));
   const source = body.source === 'cashier' ? 'cashier' : 'kiosk';
+  const serviceType =
+    body.service_type === undefined || body.service_type === null || body.service_type === ''
+      ? 'DINE_IN'
+      : String(body.service_type).toUpperCase().replace(/[ -]/g, '_');
+  if (serviceType !== 'DINE_IN' && serviceType !== 'TAKE_OUT') {
+    return fail(res, 400, 'INVALID_SERVICE_TYPE', 'Service type must be DINE_IN or TAKE_OUT.');
+  }
 
   // Reserve the public order number first so two orders never share one.
   store.counter += 1;
@@ -287,9 +364,13 @@ app.post('/api/v1/orders', wrap(async (req, res) => {
   const order = {
     order_no,
     source,
+    service_type: serviceType,
     payment_status: 'PENDING',
     fulfillment_status: 'RECEIVED',
     items,
+    subtotal,
+    discount,
+    payment_method_pref: paymentMethod,
     total,
     erpnext_sales_order: salesOrder || null,
     payment: null,
@@ -326,18 +407,52 @@ const payHandler = wrap(async (req, res) => {
   if (order.payment_status !== 'PENDING') return fail(res, 409, 'NOT_PAYABLE', 'This order cannot be paid.');
 
   const body = req.body || {};
-  const method = String(body.method || 'CASH').toUpperCase().slice(0, 20);
-  const received = body.amount_received === undefined ? order.total : Number(body.amount_received);
-  if (!Number.isFinite(received) || received < order.total) {
-    return fail(res, 400, 'INSUFFICIENT_PAYMENT', `Amount received must be at least ${order.total}.`);
+  const method = body.method === undefined ? order.payment_method_pref || 'CASH' : normalizeMethod(body.method);
+  if (!method) {
+    return fail(res, 400, 'INVALID_PAYMENT_METHOD', 'Payment method must be ' + PAYMENT_METHODS.join(', ') + '.');
+  }
+  const reference =
+    body.reference === undefined || body.reference === null ? null : String(body.reference).trim().slice(0, 40) || null;
+
+  // A discount claimed at the kiosk only counts after the cashier has checked the customer's ID.
+  const claim = order.discount && order.discount.status === 'PENDING_VERIFICATION' ? order.discount : null;
+  const subtotal = order.subtotal === undefined ? order.total : order.subtotal;
+  let amountDue = order.total;
+  if (claim) {
+    if (typeof body.discount_verified !== 'boolean') {
+      return fail(res, 409, 'DISCOUNT_VERIFICATION_REQUIRED', 'Check the customer ID, then send discount_verified as true or false.');
+    }
+    if (!body.discount_verified) amountDue = subtotal;
+  }
+
+  const received = body.amount_received === undefined ? amountDue : Number(body.amount_received);
+  if (!Number.isFinite(received) || received < amountDue) {
+    return fail(res, 400, 'INSUFFICIENT_PAYMENT', `Amount received must be at least ${amountDue}.`);
+  }
+  if (method !== 'CASH' && money(received) !== money(amountDue)) {
+    return fail(res, 400, 'EXACT_AMOUNT_REQUIRED', 'QRPH and card payments must be for the exact amount.');
   }
 
   const now = new Date().toISOString();
+  if (claim) {
+    if (body.discount_verified) {
+      claim.status = 'VERIFIED';
+      const idText = String(body.discount_id_number || '').replace(/[^A-Za-z0-9]/g, '');
+      claim.id_last4 = idText ? idText.slice(-4) : null;
+    } else {
+      claim.status = 'REJECTED';
+      order.total = subtotal;
+    }
+    claim.checked_by = req.actor;
+  }
   order.payment = {
     method,
+    reference,
+    subtotal,
+    discount_amount: order.discount && order.discount.status === 'VERIFIED' ? order.discount.amount : 0,
     amount_due: order.total,
     amount_received: received,
-    change: Math.round((received - order.total) * 100) / 100,
+    change: money(received - order.total),
     paid_at: now,
     cashier: req.actor,
   };
@@ -354,7 +469,13 @@ const payHandler = wrap(async (req, res) => {
           comment_type: 'Info',
           reference_doctype: 'Sales Order',
           reference_name: order.erpnext_sales_order,
-          content: `Order ${order.order_no} paid (${method}) ${order.total} by ${req.actor}`,
+          content:
+            `Order ${order.order_no} paid (${method}) ${order.total} by ${req.actor}` +
+            (order.discount
+              ? `; discount ${order.discount.type} ${order.discount.status}` +
+                (order.discount.status === 'VERIFIED' ? ` -${order.discount.amount}` : '')
+              : '') +
+            (reference ? `; ref ${reference}` : ''),
         },
       });
     } catch (err) {
